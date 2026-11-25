@@ -1,0 +1,4 @@
+.hover_test
+__pycache__/
+*.png
+!docs/*.png
