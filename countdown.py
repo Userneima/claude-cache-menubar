@@ -172,7 +172,10 @@ def scan(path, limit=TAIL):
                 continue
             t = stamp(row["timestamp"])
             if kind == "user":
-                user_times.append(t)
+                # Meta lines (skill bodies, hook context) and compaction summaries are not the line a
+                # request followed, so they must not move the countdown's start.
+                if not row.get("isMeta") and not row.get("isCompactSummary"):
+                    user_times.append(t)
                 # T3 Code sends what you type through the Agent SDK, so its prompts are marked "sdk";
                 # only trusted from T3 (entrypoint t3-code), since scripted runs can carry "sdk" too.
                 origin = row.get("turnOrigin")
@@ -209,9 +212,14 @@ def scan(path, limit=TAIL):
     request_at = max((u for u in user_times if last_at is not None and u <= last_at), default=None)
     if (last_at is None or ttl is None or typed_at is None or request_at is None) and limit and size > limit:
         return scan(path, 0)  # the answer lies before the tail: read the whole file once
-    return last_at, ttl, typed_at, compacted_at, model, cwd, cold_resumes(replies, typed_all, ttl or HOUR), request_at
+    return last_at, ttl, typed_at, compacted_at, model, cwd, cold_resumes(replies, typed_all, ttl or FIVE_MIN, user_times), request_at
 
-def cold_resumes(replies, typed, ttl):
+def request_start(reply, user_times):
+    """When the request behind a reply was sent: the latest user line at or before it, else 90 s
+    before the reply (replies landed up to ~80 s after the request, p99 78 s, measured 2026-11-16)."""
+    return max((u for u in user_times if u <= reply), default=reply - 90)
+
+def cold_resumes(replies, typed, ttl, user_times):
     """Times you typed into this conversation after its cache had already expired: the measure of
     whether the countdown is worth having. Only covers what was read (the tail, or the whole
     file when the tail fell short), so it can undercount a very long conversation."""
@@ -219,7 +227,8 @@ def cold_resumes(replies, typed, ttl):
     out = []
     for t in typed:
         before = [r for r in replies if r < t]
-        if before and t - before[-1] > ttl:
+        # Same clock as the countdown: from the request behind the last reply, not the reply itself.
+        if before and t - request_start(before[-1], [x for x in user_times if x < t]) > ttl:
             out.append(t)
     return out
 
@@ -288,7 +297,7 @@ for path in glob.glob(os.path.join(ROOT, "*", "*.jsonl")):
     # The cache restarts when the request is sent; transcripts stamp the reply. Count from the line the
     # request followed; without one, from 90 s before the reply (replies landed up to ~80 s after the
     # request, p99 78 s, measured 2026-11-16).
-    start = request_at if request_at is not None else last_at - 90
+    start = request_at if request_at is not None else request_start(last_at, [])
     # A conversation whose transcript names no tier is counted on the shorter 5-minute tier, so it
     # may say "expired" early but never "warm" for a cold cache.
     rows[rec] = {"last": last_at, "start": start, "ttl": ttl or FIVE_MIN, "tier_known": ttl is not None,

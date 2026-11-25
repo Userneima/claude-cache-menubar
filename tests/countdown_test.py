@@ -121,4 +121,10 @@ out = run_records({"local_ok.json": {"cliSessionId": "ok", "title": "好的"},
 check("好的" in out and out.count("\t") >= 4, "a record with wrong field types does not take the menu down")
 out = run_records({"local_a b|web=http:.json": {"cliSessionId": "odd", "title": "怪文件名"}})
 check("怪文件名" in out and "open=" not in out, "a record file name outside the app's id pattern never becomes a link")
+meta = dict(u(200)); meta["isMeta"] = True
+out = run_lines([u(330), meta, {**a(170), "message": {"model": "m", "usage": {"cache_creation": {"ephemeral_5m_input_tokens": 9}}}}])
+check(out.startswith("⏱ 已过期"), "a meta line between the request and a slow reply does not move the start")
+a5 = lambda ago: {**a(ago), "message": {"model": "m", "usage": {"cache_creation": {"ephemeral_5m_input_tokens": 9}}}}
+out = run_lines([u(1000), a5(840), u(600), a5(590)])
+check("过期后才接着聊" in out, "typing 6.7 min after the request (5 min after a slow reply) counts as a cold resume")
 sys.exit(1 if failed else 0)

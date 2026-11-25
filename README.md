@@ -4,7 +4,7 @@
 
 A macOS menu bar countdown for the prompt cache of every recent Claude Code conversation.
 
-Claude Code keeps each conversation's context in Anthropic's prompt cache for 5 minutes or 1 hour after the last reply. Send the next message inside that window and the context is read from cache at a fraction of the price. Send it after the window and the whole conversation is written into the cache again, billed at 1.25× (5-minute tier) or 2× (1-hour tier) the base input price instead of the 0.1× cache-read price. On a long conversation that is the difference between cents and dollars for one message on API billing; on a subscription it uses up your usage limits faster.
+Claude Code keeps each conversation's context in Anthropic's prompt cache for 5 minutes or 1 hour, counted from the last request that used it. Send the next message inside that window and the cached part of the context is read at a fraction of the input price. Send it after the window and that part is written into the cache again, at 1.25× (5-minute tier) or 2× (1-hour tier) the base input price instead of the much cheaper cache-read price (see Anthropic's [prompt caching pricing](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)). On a long conversation that can be the difference between cents and dollars for one message on API billing; on a subscription it uses up your usage limits faster.
 
 This app shows, before you type, which conversations are still warm and how long they have left.
 
@@ -24,7 +24,7 @@ This app shows, before you type, which conversations are still warm and how long
 |---|---|---|
 | Claude desktop app | yes, with the app's titles | yes |
 | Terminal (`claude`) | yes | no |
-| [T3 Code](https://t3.codes) | yes, with T3's titles; settled and archived threads are hidden | yes: in the T3 app; when the app is not running, in T3's local web page (needs its local server running). An already open tab is reused if your default browser is Chrome, Edge, Brave, Arc or ego lite and you allow the app to control it; otherwise a new tab opens |
+| [T3 Code](https://t3.codes) | yes, with T3's titles; settled and archived threads are hidden | yes, when T3's environment id (`~/.t3/userdata/environment-id`) is readable: in the T3 app; when the app is not running, in T3's local web page (needs its local server running). If your default browser is Chrome, Edge, Brave, Arc or ego lite and is running, the open T3 tab is reused once you allow the app to control it; otherwise a new tab opens |
 
 Scripted runs (`claude -p`) are skipped.
 
@@ -41,7 +41,7 @@ CACHE_COUNTDOWN_LANG=zh ./install.sh # Chinese menu
 
 The installer runs the tests, builds `~/Applications/CacheCountdown.app` and starts it at login. Rerun it after pulling updates.
 
-The first time you click a T3 row while T3 runs in the browser, macOS asks whether the app may control your browser. Allow it to reuse the open T3 tab; deny it and each click opens a new tab.
+The first time you click a T3 row while T3 runs in a supported browser that is already open, macOS asks whether the app may control that browser. Allow it to reuse the open T3 tab; deny it and each click opens a new tab.
 
 Uninstall: `./install.sh --uninstall`. To stop it until the next login, use the last menu item.
 
