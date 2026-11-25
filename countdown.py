@@ -43,8 +43,12 @@ def app_sessions(now):
             # (seen 2026-11-17: record claude-fable-5-2, last response claude-opus-5-5).
             # lastFocusedAt moves when you switch to the conversation, before you type anything
             # (seen 2026-11-17: a conversation last typed into 3.8 h ago had been focused 2 min ago).
-            focused = (d.get("lastFocusedAt") or 0) / 1000 or None
-            rec = (f, bool(d.get("isArchived")), d.get("title"), (d.get("model") or "").split("[")[0], focused)
+            lf = d.get("lastFocusedAt")
+            focused = lf / 1000 if isinstance(lf, (int, float)) and lf > 0 else None
+            # Every field is checked for its type: one odd record must not take the whole menu down.
+            title = d.get("title") if isinstance(d.get("title"), str) else None
+            model = d.get("model") if isinstance(d.get("model"), str) else ""
+            rec = (f, d.get("isArchived") is True, title, model.split("[")[0], focused)
             for sid in [d.get("cliSessionId"), d.get("lastAssistantCliSessionId")] + list(d.get("priorCliSessionIds") or []):
                 if isinstance(sid, str) and sid:
                     out[sid] = rec
@@ -149,8 +153,13 @@ def scan(path, limit=TAIL):
     compaction summaries), or a message you queued mid-turn (attachment queued_command, origin
     human), which never becomes a user line of its own.
     compacted_at: the latest compact_boundary; when newer than last_at, the next request writes
-    the compacted conversation into the cache whatever the timer says."""
+    the compacted conversation into the cache whatever the timer says.
+    request_at: the latest user line (a prompt or a tool result) at or before last_at. The request
+    that produced the last reply was sent right after it was written, and the cache lifetime
+    restarts at the request, not when the reply lands (a long reply can take minutes), so counting
+    from here never runs past the real expiry."""
     last_at = ttl = typed_at = compacted_at = model = cwd = None
+    user_times = []
     replies, typed_all = [], []
     lines, size = tail_lines(path, limit)
     for line in reversed(lines):
@@ -163,6 +172,7 @@ def scan(path, limit=TAIL):
                 continue
             t = stamp(row["timestamp"])
             if kind == "user":
+                user_times.append(t)
                 # T3 Code sends what you type through the Agent SDK, so its prompts are marked "sdk";
                 # only trusted from T3 (entrypoint t3-code), since scripted runs can carry "sdk" too.
                 origin = row.get("turnOrigin")
@@ -196,9 +206,10 @@ def scan(path, limit=TAIL):
             continue
         if ttl is None and h + m > 0:
             ttl = HOUR if h >= m else FIVE_MIN
-    if (last_at is None or ttl is None or typed_at is None) and limit and size > limit:
+    request_at = max((u for u in user_times if last_at is not None and u <= last_at), default=None)
+    if (last_at is None or ttl is None or typed_at is None or request_at is None) and limit and size > limit:
         return scan(path, 0)  # the answer lies before the tail: read the whole file once
-    return last_at, ttl, typed_at, compacted_at, model, cwd, cold_resumes(replies, typed_all, ttl or HOUR)
+    return last_at, ttl, typed_at, compacted_at, model, cwd, cold_resumes(replies, typed_all, ttl or HOUR), request_at
 
 def cold_resumes(replies, typed, ttl):
     """Times you typed into this conversation after its cache had already expired: the measure of
@@ -231,7 +242,7 @@ for path in glob.glob(os.path.join(ROOT, "*", "*.jsonl")):
     try:
         if now - os.path.getmtime(path) > WINDOW + HOUR:
             continue
-        last_at, ttl, typed_at, compacted_at, model, cwd, colds = scan(path)
+        last_at, ttl, typed_at, compacted_at, model, cwd, colds, request_at = scan(path)
         # A resumed conversation keeps a copy of its history in the new transcript, so the same
         # message shows up in both files; count each typed moment once.
         cold_times.update(round(c) for c in colds if now - c <= WINDOW)
@@ -262,14 +273,26 @@ for path in glob.glob(os.path.join(ROOT, "*", "*.jsonl")):
     # (the app's own URL handler accepts ^local_[A-Za-z0-9-]{1,64}$; read from the app bundle 2026-11-17).
     # A T3 thread opens with t3code://threads/<env>/<thread>; main.swift builds that from "t3:<env>/<thread>".
     # Threads started by another thread through T3's MCP tools have ids like mcp:launch:<hex>.
-    local = os.path.basename(rec)[:-5] if rec.endswith(".json") else (
-        f"t3:{T3_ENV}/{rec[3:]}" if rec.startswith("t3:") and T3_ENV and re.fullmatch(r"[A-Za-z0-9:_-]{1,128}", rec[3:]) else None)
+    base = os.path.basename(rec)[:-5] if rec.endswith(".json") else ""
+    if re.fullmatch(r"local_[A-Za-z0-9-]{1,64}", base):
+        local = base
+    elif rec.startswith("t3:") and T3_ENV and re.fullmatch(r"[A-Za-z0-9:_-]{1,128}", rec[3:]):
+        local = f"t3:{T3_ENV}/{rec[3:]}"
+    else:
+        local = None
     seen_any_response = True
     if ttl:
         tier_known = True
     # "seen": the last time you were in this conversation, typing or just switching to it.
     seen = max(typed_at or 0, focused or 0) or None
-    rows[rec] = {"last": last_at, "ttl": ttl or HOUR, "typed": typed_at, "seen": seen, "name": name, "note": note, "local": local}
+    # The cache restarts when the request is sent; transcripts stamp the reply. Count from the line the
+    # request followed; without one, from 90 s before the reply (replies landed up to ~80 s after the
+    # request, p99 78 s, measured 2026-11-16).
+    start = request_at if request_at is not None else last_at - 90
+    # A conversation whose transcript names no tier is counted on the shorter 5-minute tier, so it
+    # may say "expired" early but never "warm" for a cold cache.
+    rows[rec] = {"last": last_at, "start": start, "ttl": ttl or FIVE_MIN, "tier_known": ttl is not None,
+                 "typed": typed_at, "seen": seen, "name": name, "note": note, "local": local}
 
 # The conversation you were last in (switched to or typed into) comes first and drives the menu bar,
 # so it shows the one on your screen at the moment you decide whether to type. Ones you were never in
@@ -290,14 +313,8 @@ if not rows:
     print(L("No conversations in the last 6 hours", "最近 6 小时没有对话"))
     raise SystemExit
 
-# The cache timer restarts when a request reads it, but transcripts only stamp the response, which
-# lands up to ~80 s later (p99 78 s, measured 2026-11-16). Count from 90 s earlier so the countdown
-# never says "still warm" for a cache that has already gone cold.
-MARGIN = 90
-for x in rows:
-    x["last"] -= MARGIN
 r = rows[0]
-left = r["last"] + r["ttl"] - now
+left = r["start"] + r["ttl"] - now
 if r["note"]:
     print(f"⏱ {r['note'][1]} | status=warning")
 elif left > 0:
@@ -308,7 +325,7 @@ print("---")
 # Each row is "name<TAB>detail<TAB>time": main.swift puts the name in normal ink, the detail in
 # small grey after it, and the time in a right-aligned bold column so all times scan at once.
 for r in rows[:MAX_ROWS]:
-    left = r["last"] + r["ttl"] - now
+    left = r["start"] + r["ttl"] - now
     opener = f" open={r['local']}" if r["local"] else ""
     if opener and r["local"].startswith("t3:") and T3_WEB:
         opener += f" web={T3_WEB}"  # main.swift opens the web page when the T3 app is not running
@@ -319,10 +336,12 @@ for r in rows[:MAX_ROWS]:
         detail = L("just compacted", "刚压缩过") if r["note"][0] == "compacted" else L("model changed", "换了模型")
         print(f"{short}\t{detail}\t" + L("next turn rewrites", "下一条会重写") + f" | status=warning{opener}")
     elif left > 0:
-        until = datetime.fromtimestamp(r["last"] + r["ttl"]).strftime("%H:%M")
+        until = datetime.fromtimestamp(r["start"] + r["ttl"]).strftime("%H:%M")
         status = "warning" if left <= 600 else "good"
         # Almost every row is the 1-hour tier, so only the exception is named.
         expires = L(f"expires {until}", f"{until} 过期")
+        if not r["tier_known"]:
+            tier = L("tier unknown, counted as 5m", "档位未知，按 5 分钟算")
         detail = expires if r["ttl"] == HOUR else f"{tier} · {expires}"
         print(f"{short}\t{detail}\t{fmt(left)} | status={status}{opener}")
     else:

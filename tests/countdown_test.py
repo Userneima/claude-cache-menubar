@@ -33,9 +33,9 @@ def check(ok, name):
     failed += not ok
 
 out = run([{"sid": "a", "typed": 600, "reply": 590, "tier": "1h"}])
-check(out.startswith("⏱ 49分钟"), "1-hour tier counts down from 90 s before the last reply")
-out = run([{"sid": "a", "typed": 3540, "reply": 3530, "tier": "1h"}])
-check(out.startswith("⏱ 已过期"), "within the last 90 s it already says expired, never warm when cold")
+check(out.startswith("⏱ 50分钟"), "1-hour tier counts down from the request (the user line before the reply)")
+out = run([{"sid": "a", "typed": 330, "reply": 170, "tier": "5m"}])
+check(out.startswith("⏱ 已过期"), "a slow reply does not extend the countdown: the request was sent over 5 minutes ago")
 out = run([{"sid": "a", "typed": 400, "reply": 390, "tier": "5m"}])
 check(out.startswith("⏱ 已过期"), "5-minute tier expires after 5 minutes")
 out = run([{"sid": "a", "typed": 60, "reply": 50, "tier": "1h"},
@@ -78,7 +78,7 @@ def t3_db(sid, title, archived=False, env=None, thread=None):
     return path
 t3u = lambda ago: {"type": "user", "turnOrigin": "sdk", "entrypoint": "t3-code", "timestamp": iso(now - ago), "message": {"content": "x"}}
 out = run_lines([t3u(600), a(590)], t3_db("c", "T3 里的对话"))
-check(out.startswith("⏱ 49分钟") and "T3 里的对话" in out and "open=" not in out, "a T3 thread shows with its T3 title; without an environment id it is not clickable")
+check(out.startswith("⏱ 50分钟") and "T3 里的对话" in out and "open=" not in out, "a T3 thread shows with its T3 title; without an environment id it is not clickable")
 out = run_lines([t3u(600), a(590)], t3_db("c", "T3 里的对话", archived=True))
 check(out.startswith("⏱ –"), "an archived T3 thread is skipped")
 sdk = dict(t3u(600)); sdk.pop("entrypoint")
@@ -93,7 +93,7 @@ con.execute("update orchestration_v2_projection_threads set thread_id='mcp:launc
 out = run_lines([t3u(600), a(590)], db)
 check("open=t3:env-1/mcp:launch:ab12" in out, "a thread launched through T3's MCP tools (id with colons) opens too")
 out = run([{"sid": "a", "typed": 600, "reply": 590, "tier": "1h"}], lang="en")
-check(out.startswith("⏱ 49 min") and "expires" in out and not any("\u4e00" <= ch <= "\u9fff" for ch in out),
+check(out.startswith("⏱ 50 min") and "expires" in out and not any("\u4e00" <= ch <= "\u9fff" for ch in out),
       "English is the default language and shows no Chinese")
 out = run([{"sid": "a", "typed": 5000, "reply": 4990, "tier": "1h"}], lang="en")
 check(out.startswith("⏱ expired"), "English expired state")
@@ -103,4 +103,22 @@ out = run_lines([t3u(600), a(590)], t3_db("c", "T3 里的对话", thread={"settl
 check("T3 里的对话" in out, "a thread reopened after settling shows again")
 out = run_lines([t3u(600), a(590)], t3_db("c", "T3 里的对话", thread={"settledAt": "2026-11-25T02:00:00Z", "settledOverride": "active"}))
 check("T3 里的对话" in out, "a manual 'active' override beats settledAt")
+out = run([{"sid": "a", "typed": 600, "reply": 590, "tier": "1h"}, {"sid": "b", "typed": 100, "reply": 90, "tier": None, "focused": 5}])
+check(out.startswith("⏱ 4分钟") and "档位未知" in out, "a conversation without a tier is counted on the 5-minute tier and says so, even when others have one")
+def run_records(records):
+    """Desktop records written as given (file name -> JSON), each with a matching transcript."""
+    root, apps = tempfile.mkdtemp(), tempfile.mkdtemp()
+    os.makedirs(os.path.join(root, "-p")); os.makedirs(os.path.join(apps, "a", "b"))
+    for fname, rec in records.items():
+        with open(os.path.join(apps, "a", "b", fname), "w") as f:
+            json.dump(rec, f)
+        with open(os.path.join(root, "-p", rec["cliSessionId"] + ".jsonl"), "w") as f:
+            f.write("\n".join(json.dumps(l) for l in [u(600), a(590)]))
+    return subprocess.run([sys.executable, os.path.join(HERE, "countdown.py")], capture_output=True, text=True,
+                          env=dict(os.environ, CC_ROOT=root, CC_APP_SESSIONS=apps, CC_T3_DB="/nonexistent", CACHE_COUNTDOWN_LANG="zh")).stdout
+out = run_records({"local_ok.json": {"cliSessionId": "ok", "title": "好的"},
+                   "local_bad.json": {"cliSessionId": "bad", "title": {"x": 1}, "model": 3, "lastFocusedAt": "x"}})
+check("好的" in out and out.count("\t") >= 4, "a record with wrong field types does not take the menu down")
+out = run_records({"local_a b|web=http:.json": {"cliSessionId": "odd", "title": "怪文件名"}})
+check("怪文件名" in out and "open=" not in out, "a record file name outside the app's id pattern never becomes a link")
 sys.exit(1 if failed else 0)

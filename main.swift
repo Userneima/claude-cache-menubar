@@ -174,12 +174,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // "t3:<env>/<thread>" is a T3 Code thread (t3code://threads/<env>/<thread>); anything else is a desktop-app session.
         // When the T3 desktop app is not running (T3's local web page may be in use instead), a T3 row
         // opens <web origin>/<env>/<thread> in the browser.
+        // The menu text comes from a script reading local files, so only the three expected link shapes
+        // are ever opened: a desktop session id, a T3 thread, and T3's web page on this machine.
         if let id = open {
-            if id.hasPrefix("t3:") {
+            if matches(id, "^t3:[A-Za-z0-9-]{1,64}/[A-Za-z0-9:_-]{1,128}$") {
                 let appRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.t3tools.t3code").isEmpty
-                if !appRunning, let web = webOrigin { v.url = URL(string: web + "/" + id.dropFirst(3)) }
-                else { v.url = URL(string: "t3code://threads/" + id.dropFirst(3)) }
-            } else { v.url = URL(string: "claude://code/continue?session=\(id)") }
+                if !appRunning, let web = webOrigin, matches(web, "^http://(127\\.0\\.0\\.1|localhost):[0-9]{1,5}$") {
+                    v.url = URL(string: web + "/" + id.dropFirst(3))
+                } else { v.url = URL(string: "t3code://threads/" + id.dropFirst(3)) }
+            } else if matches(id, "^local_[A-Za-z0-9-]{1,64}$") {
+                v.url = URL(string: "claude://code/continue?session=\(id)")
+            }
         }
         // VoiceOver would read the dot as "black circle"; give it the row in words instead.
         v.setAccessibilityElement(true)
@@ -410,3 +415,5 @@ func openInExistingTab(_ u: URL) {
         if !result.hasPrefix("reused") { DispatchQueue.main.async { NSWorkspace.shared.open(u) } }
     }
 }
+
+func matches(_ s: String, _ pattern: String) -> Bool { s.range(of: pattern, options: .regularExpression) != nil }

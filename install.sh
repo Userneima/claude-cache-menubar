@@ -49,8 +49,11 @@ launchctl bootout "gui/$(id -u)/$ID" 2>/dev/null || true
 # bootout returns before the old job is fully gone, so an immediate bootstrap can fail with
 # "Input/output error"; retry for a few seconds.
 for i in 1 2 3 4 5; do
+  if [ "$i" = 5 ]; then
+    launchctl bootstrap "gui/$(id -u)" "$PLIST" && break
+    echo "bootstrap failed (error above); retry with: launchctl bootstrap gui/$(id -u) $PLIST"; exit 1
+  fi
   launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && break
-  [ "$i" = 5 ] && { echo "bootstrap failed; run: launchctl bootstrap gui/$(id -u) $PLIST"; exit 1; }
   sleep 1
 done
 echo "installed: $APP"
