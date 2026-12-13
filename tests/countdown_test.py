@@ -127,4 +127,37 @@ check(out.startswith("⏱ 已过期"), "a meta line between the request and a sl
 a5 = lambda ago: {**a(ago), "message": {"model": "m", "usage": {"cache_creation": {"ephemeral_5m_input_tokens": 9}}}}
 out = run_lines([u(1000), a5(840), u(600), a5(590)])
 check("过期后才接着聊" in out, "typing 6.7 min after the request (5 min after a slow reply) counts as a cold resume")
+def astra(events, archived=False, lang="zh", source="vscode"):
+    db = t3_db("session", "Timer", archived=archived, env="env-1")
+    with sqlite3.connect(db) as con:
+        con.execute("update orchestration_v2_projection_provider_threads set provider='codex'")
+    with tempfile.TemporaryDirectory() as home:
+        os.mkdir(os.path.join(home, "sessions"))
+        path = os.path.join(home, "sessions", "rollout-session.jsonl")
+        with sqlite3.connect(os.path.join(home, "state_5.sqlite")) as con:
+            con.execute("create table threads(id text, rollout_path text, updated_at int, archived int, source text)")
+            con.execute("insert into threads values ('session', ?, ?, 0, ?)", (path, int(time.time()), source))
+        with open(path, "w") as f:
+            for ago, kind, payload in events:
+                print(json.dumps(dict(timestamp=iso(time.time()-ago), type=kind, payload=payload)), file=f)
+        env = dict(os.environ, CC_ROOT=home, CC_APP_SESSIONS=home, CC_T3_DB=db,
+                   CODEX_HOME=home, CACHE_COUNTDOWN_LANG=lang)
+        return subprocess.check_output([sys.executable, os.path.join(HERE, "countdown.py")], env=env, text=True)
+
+def usage(ago, model="gpt-6.3-astra"):
+    return ago, "token_usage_record", dict(thread_id="session", model=model, usage=dict(input_tokens=100))
+
+start = (1900, "event_msg", dict(type="task_started"))
+tool = (610, "response_item", dict(type="custom_tool_call_output"))
+out = astra([start, usage(1700), tool, usage(50), (1, "event_msg", dict(type="token_count"))])
+check(out.startswith("⏱ 约20分钟") and "Timer" in out and "Astra" in out and "open=t3:env-1/th1" in out,
+      "Astra refreshes from the tool result before the confirmed request, with a T3 link")
+check("已超时" in astra([start, usage(1700), tool]), "a pending tool result cannot revive a timer")
+check("Timer" not in astra([start, usage(10)], archived=True), "archived Astra threads stay hidden")
+check("Timer" not in astra([start, usage(100), usage(1, "other")]), "a different model supersedes Astra")
+check("~20 min" in astra([start, tool, usage(1)], lang="en"), "English estimates are marked")
+large = (121, "response_item", dict(type="function_call_output", output="a" * 2200000))
+check("约28分钟" in astra([start, large, usage(5)]), "a large tool result retains its request clock")
+check("Timer" not in astra([start, usage(5)], source='{"subagent":{}}'), "subagents cannot take over the menu")
+check("待更新" in astra([start, usage(5), (2, "compacted", {})]), "compaction pauses the estimate")
 sys.exit(1 if failed else 0)

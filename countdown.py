@@ -95,8 +95,8 @@ def t3_settled(payload):
     settled, unsettled = d.get("settledAt"), d.get("unsettledAt")
     return bool(settled) and (not unsettled or settled > unsettled)
 
-def t3_sessions():
-    """T3 Code threads that run Claude, keyed by transcript id: (record key, is_archived, title, "", None).
+def t3_sessions(provider):
+    """T3 Code threads for one provider, keyed by transcript id: (record key, is_archived, title, "", None).
     T3 drives Claude Code through the Agent SDK, so its transcripts land in ~/.claude/projects like
     any other, but there is no desktop-app record. The thread title and archive state live in T3's
     own database; each Claude provider thread names its transcript in payload_json.nativeThreadRef.nativeId
@@ -110,8 +110,8 @@ def t3_sessions():
         q = """select p.payload_json, t.thread_id, t.title, t.archived_at, t.deleted_at, t.payload_json
                from orchestration_v2_projection_provider_threads p
                join orchestration_v2_projection_threads t on t.thread_id = p.thread_id
-               where p.provider = 'claudeAgent'"""
-        for payload, thread_id, title, archived, deleted, tpayload in con.execute(q):
+               where p.provider = ?"""
+        for payload, thread_id, title, archived, deleted, tpayload in con.execute(q, (provider,)):
             try:
                 sid = (json.loads(payload).get("nativeThreadRef") or {}).get("nativeId")
             except Exception:
@@ -232,6 +232,92 @@ def cold_resumes(replies, typed, ttl, user_times):
             out.append(t)
     return out
 
+def astra_rows(now, apps):
+    if not apps:
+        return
+    import sqlite3
+    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    sessions = os.path.realpath(os.path.join(home, "sessions"))
+    try:
+        db = sqlite3.connect(f"file:{home}/state_5.sqlite?mode=ro", uri=True, timeout=1)
+        try:
+            recent = db.execute("select id, rollout_path from threads where archived=0 and source in ('vscode','cli') and updated_at>=?",
+                                (int(now - WINDOW),)).fetchall()
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return
+    for sid, path in recent:
+        if sid not in apps or not isinstance(path, str):
+            continue
+        rec, hidden, title, _, _ = apps[sid]
+        if hidden or not os.path.realpath(path).startswith(sessions + os.sep) or not path.endswith(".jsonl"):
+            continue
+        try:
+            with open(path, "rb") as f:
+                row = astra_usage(reverse_lines(f), sid, now)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            continue
+        if row:
+            row.update(name=title or "Astra", local=t3_link(rec))
+            yield rec, row
+
+def reverse_lines(f):
+    # A single tool result can exceed TAIL. Keep incomplete lines across reads.
+    pos = f.seek(0, 2)
+    suffix = b""
+    while pos:
+        size = min(pos, TAIL)
+        pos -= size
+        f.seek(pos)
+        parts = (f.read(size) + suffix).split(b"\n")
+        suffix = parts[0]
+        yield from reversed(parts[1:])
+    if suffix:
+        yield suffix
+
+def astra_usage(lines, sid, now):
+    # Only a recorded model request advances the clock. A tool can finish long
+    # after the previous response, or the turn can be cancelled before resuming.
+    last = start = typed = None
+    compacted = False
+    for line in lines:
+        if start is not None and b'"task_started"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue  # partial tail or append
+        kind, p = event["type"], event["payload"]
+        if kind == "compacted" and last is None:
+            compacted = True
+        if kind == "token_usage_record" and p.get("thread_id") == sid:
+            if last is None:
+                if p.get("model") != "gpt-6.3-astra" or not p["usage"].get("input_tokens"):
+                    return
+                last = stamp(event["timestamp"])
+                if now - last > WINDOW:
+                    return
+            elif start is None:
+                start = stamp(event["timestamp"])
+        if last is None:
+            continue
+        if kind == "response_item" and p.get("type") in ("function_call_output", "custom_tool_call_output"):
+            if start is None:
+                start = stamp(event["timestamp"])
+        if kind == "event_msg" and p.get("type") == "task_started":
+            typed = stamp(event["timestamp"])
+            start = start or typed
+            break
+    if last and start:
+        return dict(last=last, start=start, ttl=1800, estimated=True, typed=typed, seen=typed,
+                    note=("compacted", L("compacted", "已压缩")) if compacted else None)
+
+def t3_link(rec):
+    if rec.startswith("t3:") and T3_ENV and re.fullmatch(r"[A-Za-z0-9:_-]{1,128}", rec[3:]):
+        return f"t3:{T3_ENV}/{rec[3:]}"
+
+
 def fmt(sec):
     mins = int((sec + 59) // 60)
     if mins > 60:
@@ -244,7 +330,7 @@ seen_any_response = tier_known = False
 cold_times = set()
 apps = app_sessions(now)
 T3_ENV, T3_WEB = t3_env(), t3_web()
-apps.update({k: v for k, v in t3_sessions().items() if k not in apps})
+apps.update({k: v for k, v in t3_sessions("claudeAgent").items() if k not in apps})
 for path in glob.glob(os.path.join(ROOT, "*", "*.jsonl")):
     if os.path.basename(os.path.dirname(path)).startswith(SKIP_DIRS):
         continue
@@ -285,10 +371,8 @@ for path in glob.glob(os.path.join(ROOT, "*", "*.jsonl")):
     base = os.path.basename(rec)[:-5] if rec.endswith(".json") else ""
     if re.fullmatch(r"local_[A-Za-z0-9-]{1,64}", base):
         local = base
-    elif rec.startswith("t3:") and T3_ENV and re.fullmatch(r"[A-Za-z0-9:_-]{1,128}", rec[3:]):
-        local = f"t3:{T3_ENV}/{rec[3:]}"
     else:
-        local = None
+        local = t3_link(rec)
     seen_any_response = True
     if ttl:
         tier_known = True
@@ -303,6 +387,13 @@ for path in glob.glob(os.path.join(ROOT, "*", "*.jsonl")):
     rows[rec] = {"last": last_at, "start": start, "ttl": ttl or FIVE_MIN, "tier_known": ttl is not None,
                  "typed": typed_at, "seen": seen, "name": name, "note": note, "local": local}
 
+claude_unknown = seen_any_response and not tier_known
+if claude_unknown:
+    rows.clear()
+for rec, row in astra_rows(now, t3_sessions("codex")):
+    if rec not in rows or rows[rec]["last"] < row["last"]:
+        rows[rec] = row
+
 # The conversation you were last in (switched to or typed into) comes first and drives the menu bar,
 # so it shows the one on your screen at the moment you decide whether to type. Ones you were never in
 # (a side session started by another session, a background run) follow by last response.
@@ -310,7 +401,7 @@ rows = sorted(rows.values(), key=lambda r: (r["seen"] is not None, r["seen"] or 
 # Self-check: these files are the apps' internal formats, not a public API. If responses exist but
 # none carries a cache tier, the format changed and every number below would be a guess; say so
 # instead of showing a confident countdown.
-if seen_any_response and not tier_known:
+if claude_unknown and not rows:
     print("⏱ ? | status=critical")
     print("---")
     print(L("Can't read cache info, so the countdown is paused; a Claude update probably changed the transcript format | color=gray",
@@ -327,9 +418,10 @@ left = r["start"] + r["ttl"] - now
 if r["note"]:
     print(f"⏱ {r['note'][1]} | status=warning")
 elif left > 0:
-    print(f"⏱ {fmt(left)}" + (" | status=warning" if left <= 600 else ""))
+    prefix = L("~", "约") if r.get("estimated") else ""
+    print(f"⏱ {prefix}{fmt(left)}" + (" | status=warning" if left <= 600 else ""))
 else:
-    print(L("⏱ expired", "⏱ 已过期") + " | status=critical")
+    print((L("⏱ timed out", "⏱ 已超时") if r.get("estimated") else L("⏱ expired", "⏱ 已过期")) + " | status=critical")
 print("---")
 # Each row is "name<TAB>detail<TAB>time": main.swift puts the name in normal ink, the detail in
 # small grey after it, and the time in a right-aligned bold column so all times scan at once.
@@ -341,9 +433,18 @@ for r in rows[:MAX_ROWS]:
     name = r["name"].replace("|", "｜").replace("\t", " ").replace("\n", " ")
     short = name if len(name) <= 22 else name[:21] + "…"
     tier = L("1h tier", "1小时档") if r["ttl"] == HOUR else L("5m tier", "5分钟档")
-    if r["note"]:
+    if r["note"] and r.get("estimated"):
+        print(f"{short}\tAstra · {r['note'][1]}\t" + L("pending", "待更新") + f" | status=warning{opener}")
+    elif r["note"]:
         detail = L("just compacted", "刚压缩过") if r["note"][0] == "compacted" else L("model changed", "换了模型")
         print(f"{short}\t{detail}\t" + L("next turn rewrites", "下一条会重写") + f" | status=warning{opener}")
+    elif r.get("estimated"):
+        until = datetime.fromtimestamp(r["start"] + r["ttl"]).strftime("%H:%M")
+        if left > 0:
+            status = "warning" if left <= 600 else "good"
+            print(f"{short}\tAstra · {until}\t" + L("~", "约") + fmt(left) + f" | status={status}{opener}")
+        else:
+            print(f"{short}\tAstra\t" + L("timed out", "已超时") + f" | status=critical dim=1{opener}")
     elif left > 0:
         until = datetime.fromtimestamp(r["start"] + r["ttl"]).strftime("%H:%M")
         status = "warning" if left <= 600 else "good"
@@ -359,7 +460,9 @@ if len(rows) > MAX_ROWS:
     print(L(f"{len(rows) - MAX_ROWS} more not listed", f"另有 {len(rows) - MAX_ROWS} 个对话没列出") + " | size=11 color=gray")
 # Whether the tool earns its place: how often you still typed into a conversation whose cache had
 # expired. Shown only when it happened, as a number, not as advice.
+if claude_unknown:
+    print(L("Claude cache tier unavailable", "读不到 Claude 缓存档位") + " | color=gray")
 if cold_times:
     print("---")
-    print(L(f"Resumed after expiry {len(cold_times)} times in the last 6 hours",
-            f"最近 6 小时有 {len(cold_times)} 次在过期后才接着聊") + " | size=11 color=gray")
+    print(L(f"Claude · Resumed after expiry {len(cold_times)} times in the last 6 hours",
+            f"Claude · 最近 6 小时有 {len(cold_times)} 次在过期后才接着聊") + " | size=11 color=gray")

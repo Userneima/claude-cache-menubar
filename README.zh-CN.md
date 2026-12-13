@@ -4,6 +4,8 @@
 
 在 macOS 菜单栏里，给最近每个 Claude Code 对话的提示缓存倒计时。
 
+菜单也会显示 T3 Code 里的 GPT-6.3 Astra 对话。工具从本机 `~/.codex/state_5.sqlite` 和 `sessions/` 匹配对话，按 [API 默认的 30 分钟](https://developers.openai.com/api/docs/guides/prompt-caching)估算。计时从最近一次有用量记录的请求前的对话开始时间或工具返回时间算起。只有工具返回、还没发出下一次请求时不会重置。“已超时”只表示超过估算时间，Codex 订阅的实际保留时间和下次能否命中仍未知。过期后继续聊的次数只统计 Claude。
+
 Claude Code 会把每个对话的上下文放进 Anthropic 的提示缓存，从最后一次用到它的请求算起，保留 5 分钟或 1 小时。在这段时间内发下一条消息，缓存住的那部分上下文按很低的读缓存价计费；过了时间再发，这部分要重新写进缓存，按基础输入价的 1.25 倍（5 分钟档）或 2 倍（1 小时档）收费，远高于读缓存价（见 Anthropic 的[提示缓存价格说明](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)）。对话一长，按 API 计费时一条消息可能就是几分钱和几美元的差别；用订阅的话，会更快用掉额度。
 
 这个小工具在你打字之前，告诉你哪些对话的缓存还在、还剩多久。

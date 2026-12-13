@@ -4,6 +4,8 @@
 
 A macOS menu bar countdown for the prompt cache of every recent Claude Code conversation.
 
+In T3 Code, the menu also shows GPT-6.3 Astra conversations. It matches T3 threads to local Codex records in `~/.codex/state_5.sqlite` and `sessions/`. The timer estimates [the default 30-minute API window](https://developers.openai.com/api/docs/guides/prompt-caching) from the turn start or tool result preceding the latest recorded model request. A pending tool result alone never resets it. “Timed out” means the estimate elapsed. Codex subscription retention and cache hits are unconfirmed. The resume count covers Claude only.
+
 Claude Code keeps each conversation's context in Anthropic's prompt cache for 5 minutes or 1 hour, counted from the last request that used it. Send the next message inside that window and the cached part of the context is read at a fraction of the input price. Send it after the window and that part is written into the cache again, at 1.25× (5-minute tier) or 2× (1-hour tier) the base input price instead of the much cheaper cache-read price (see Anthropic's [prompt caching pricing](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)). On a long conversation that can be the difference between cents and dollars for one message on API billing; on a subscription it uses up your usage limits faster.
 
 This app shows, before you type, which conversations are still warm and how long they have left.
